@@ -175,7 +175,7 @@ class ZiroomClimate(ZiroomEntity, ClimateEntity):
         if self._state(self._power.state_code) != str(self._power.on.value):
             await self._async_send(self._power.on)
         if self._state(self._mode.state_code) != str(element.value):
-            await self._async_send(element)
+            await self._async_send(element, element.value)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         temperature = kwargs.get(ATTR_TEMPERATURE)
@@ -188,12 +188,13 @@ class ZiroomClimate(ZiroomEntity, ClimateEntity):
         element = getattr(self, "_fan_elements", {}).get(fan_mode)
         if element is None:
             raise HomeAssistantError(f"这台空调不支持风速 {fan_mode}")
-        await self._async_send(element)
+        await self._async_send(element, element.value)
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
         if self._swing is None:
             return
-        await self._async_send(self._swing.on if swing_mode == SWING_ON else self._swing.off)
+        element = self._swing.on if swing_mode == SWING_ON else self._swing.off
+        await self._async_send(element, element.value)
 
 
 async def async_setup_entry(
