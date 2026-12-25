@@ -533,7 +533,7 @@ class ZiroomApi:
     async def async_get_device_detail(self, hid: str, dev_uuid: str) -> dict[str, Any]:
         return await self._post_home(
             DEVICE_DETAIL_PATH,
-            {"hid": hid, "uid": self.uid, "devUuid": dev_uuid, "groupId": "", "isGroup": "0"},
+            {"hid": hid, "uid": self.uid, "devUuid": dev_uuid, "groupId": "", "isGroup": "0", "version": 19},
             token=self.token,
         )
 
