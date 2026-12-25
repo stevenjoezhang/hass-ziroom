@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
@@ -213,6 +215,13 @@ class ZiroomDevice:
         )
 
 
+@dataclass
+class _LoginAttempt:
+    """Requests started together share one login, even if a late 40005 arrives."""
+
+    task: asyncio.Task[None] | None = None
+
+
 class ZiroomApi:
     """A class to represent the Ziroom API."""
 
@@ -236,6 +245,7 @@ class ZiroomApi:
         self.uid = uid
         self.app_version = app_version
         self.auto_relogin = auto_relogin
+        self._login_attempt = _LoginAttempt()
         self.identity = identity if identity in IDENTITIES else DEFAULT_IDENTITY
 
     def _headers(self, token: str | None = None, new_stack: bool = False) -> dict[str, str]:
@@ -325,13 +335,46 @@ class ZiroomApi:
             return await self._post_gateway(path, payload, token)
         return self._check(data, path)
 
+    async def _login_once(self, attempt: _LoginAttempt) -> None:
+        # No await between checking and publishing the task on HA's event loop.
+        if attempt.task is None:
+            attempt.task = asyncio.create_task(self.async_login())
+            attempt.task.add_done_callback(self._login_finished)
+        # Cancelling one command must not cancel login for the other commands.
+        await asyncio.shield(attempt.task)
+
+    def _login_finished(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled():
+            task.exception()  # Retrieve errors even if all waiters were cancelled.
+        self._login_attempt = _LoginAttempt()
+
     async def _post_home(
+        self, path: str, payload: dict[str, Any], token: str | None = None
+    ) -> dict[str, Any]:
+        attempt = self._login_attempt
+        try:
+            return await self._post_home_once(path, payload, token)
+        except ZiroomApiError as err:
+            if str(err.code) != CODE_TOKEN_EXPIRED:
+                raise
+            if not self.auto_relogin:
+                raise ZiroomAuthError(f"{err}，请到集成页面重新登录") from err
+        if token == self.token:
+            await self._login_once(attempt)
+        # Reuse the original command (including sno), without recursive retries.
+        return await self._post_home_once(path, payload, self.token)
+
+    async def _post_home_once(
         self, path: str, payload: dict[str, Any], token: str | None = None
     ) -> dict[str, Any]:
         try:
             return await self._post_gateway(path, payload, token)
         except ZiroomApiError as err:
-            if str(err.code) == CODE_TOKEN_EXPIRED or str(err.code).startswith("http_4"):
+            if (
+                path == CONTROL_PATH
+                or str(err.code) == CODE_TOKEN_EXPIRED
+                or str(err.code).startswith("http_4")
+            ):
                 raise
             _LOGGER.debug("%s 网关栈失败（%s），回退新栈", path, err)
             return await self._post_new(path, payload, token)
@@ -402,24 +445,22 @@ class ZiroomApi:
     async def async_verify_token(self) -> bool:
         try:
             await self._post_gateway(AUTH_PATH, {}, token=self.token)
-        except ZiroomApiError:
+        except ZiroomApiError as err:
+            if str(err.code) != CODE_TOKEN_EXPIRED:
+                raise
             return False
         return True
 
     async def async_ensure_token(self) -> None:
-        if not self.token:
-            if not self.auto_relogin and self.uid:
-                raise ZiroomAuthError("没有 token；这个身份下不自动登录，请到集成页面重新登录")
-            await self.async_login()
+        token = self.token
+        attempt = self._login_attempt
+        if token and await self.async_verify_token():
             return
-        if not await self.async_verify_token():
-            if not self.auto_relogin:
-                raise ZiroomAuthError(
-                    "token 已不可用。这个身份下不自动重新登录（会挤掉手机上的自如 App）—— "
-                    "请到集成页面重新登录。"
-                )
-            _LOGGER.warning("token 不可用，auto_relogin 已开启，重新登录（会挤掉同一身份下的其它端）")
-            await self.async_login()
+        if token != self.token:
+            return
+        if not self.auto_relogin and (token or self.uid):
+            raise ZiroomAuthError("登录已失效，这个身份不自动登录，请到集成页面重新登录")
+        await self._login_once(attempt)
 
     async def async_get_homes(self) -> list[dict[str, Any]]:
         data = await self._post_home(HOME_LIST_PATH, {"uid": self.uid}, token=self.token)

@@ -16,7 +16,6 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .api import (
     ZiroomApi,
-    ZiroomApiError,
     ZiroomAuthError,
     ZiroomDevice,
     ZiroomError,
@@ -24,7 +23,6 @@ from .api import (
 )
 from .capabilities import Capability, Element, ReadOnly, parse
 from .const import (
-    CODE_TOKEN_EXPIRED,
     CONF_ALLOW_CONTROL,
     CONF_HID,
     CONF_MQTT_ENABLED,
@@ -73,21 +71,14 @@ class ZiroomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_command: dict[str, float] = {}
 
     async def _async_update_data(self) -> dict[str, Any]:
-        for attempt in (1, 2):
-            try:
-                await self.api.async_ensure_token()
-                return await self._async_fetch()
-            except ZiroomAuthError as err:
-                raise ConfigEntryAuthFailed(str(err)) from err
-            except ZiroomApiError as err:
-                if str(err.code) == CODE_TOKEN_EXPIRED and attempt == 1:
-                    _LOGGER.info("token 已失效（40005），重新登录后再试一次")
-                    self.api.token = None
-                    continue
-                raise UpdateFailed(f"拉取失败：{err}") from err
-            except ZiroomError as err:
-                raise UpdateFailed(f"拉取失败：{err}") from err
-        raise UpdateFailed("拉取失败")
+        # The API retries only the expired request, never the entire refresh.
+        try:
+            await self.api.async_ensure_token()
+            return await self._async_fetch()
+        except ZiroomAuthError as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except ZiroomError as err:
+            raise UpdateFailed(f"拉取失败：{err}") from err
 
     async def _async_fetch(self) -> dict[str, Any]:
         homes = await self.api.async_get_homes()
@@ -178,13 +169,15 @@ class ZiroomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         port = int(info.get("nodePort") or 8883)
         topic = info.get("toAppTopic") or f"/smart/{self.hid}"
+        token = self.api.token
+
         def _create_and_connect() -> ZiroomMqtt:
             client = ZiroomMqtt(
                 host,
                 port,
                 self.api.imei,
                 self.api.uid,
-                self.api.token,
+                token,
                 on_message=self._on_mqtt_message,
                 on_connect=self._on_mqtt_connect,
                 on_disconnect=self._on_mqtt_disconnect,
@@ -200,7 +193,7 @@ class ZiroomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         mqtt.subscribe(topic, qos=2)
         self._mqtt = mqtt
-        self._mqtt_token = self.api.token
+        self._mqtt_token = token
         _LOGGER.info("MQTT 已启动 %s:%s，订阅 %s", host, port, topic)
 
     async def async_stop_mqtt(self) -> None:
